@@ -7,6 +7,7 @@ Optional Pillow support for displaying and replacing album art previews.
 """
 
 import os
+import sys
 import shutil
 import subprocess
 import threading
@@ -21,6 +22,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from difflib import SequenceMatcher
 from pathlib import Path
 import tkinter as tk
@@ -37,17 +39,19 @@ except ImportError:
     HAS_DND = False
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageTk
     HAS_PIL = True
 except ImportError:
     Image = None
+    ImageTk = None
     HAS_PIL = False
 
 
 APP_NAME = "ChilliCONCarne"
 APP_VERSION = "2.5"
 EXTENSIONS = (".rb3con", "_rb3con", ".con")
-ART_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+ART_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".png_xbox", ".dds")
+ALBUMART_SCRIPT = Path(__file__).resolve().parent / "albumart.py"
 IMPORT_TIMEOUT = 10
 IMPORT_INTERVAL = 0.25
 
@@ -503,6 +507,22 @@ def _is_art_file(path: Path) -> bool:
     return path.is_file() and path.name.lower().endswith(ART_EXTENSIONS)
 
 
+def _run_albumart(command: str, input_path: Path, output_path: Path) -> None:
+    """Invoke albumart.py via subprocess to encode or decode .png_xbox images."""
+    if not ALBUMART_SCRIPT.is_file():
+        raise FileNotFoundError(f"albumart.py not found at {ALBUMART_SCRIPT}")
+    result = subprocess.run(
+        [sys.executable, str(ALBUMART_SCRIPT), command, str(input_path), str(output_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"albumart.py {command} failed: {result.stderr or result.stdout or 'Unknown error'}"
+        )
+
+
 def _resolve_art_path(yaml_path: Path, art_name: str | None) -> Path | None:
     if not art_name:
         return None
@@ -512,16 +532,18 @@ def _resolve_art_path(yaml_path: Path, art_name: str | None) -> Path | None:
     candidate = yaml_path.parent / art_name
     if candidate.is_file():
         return candidate
-    # Fallback for Onyx Xbox/PS3 texture filenames like cover.png_xbox
-    base = re.sub(r"_(xbox|ps3|wii)$", "", art_name, flags=re.IGNORECASE)
-    if base != art_name:
-        c2 = yaml_path.parent / base
-        if c2.is_file():
-            return c2
-    for fallback in ("cover.png", "cover.jpg", "art.png", "art.jpg"):
-        c3 = yaml_path.parent / fallback
-        if c3.is_file():
-            return c3
+    # Check for .png_xbox alongside the configured name
+    for fallback in (
+        "cover.png_xbox",
+        "gen/cover.png_xbox",
+        "cover.png",
+        "cover.jpg",
+        "art.png",
+        "art.jpg",
+    ):
+        c = yaml_path.parent / fallback
+        if c.is_file():
+            return c
     return None
 
 
@@ -1139,34 +1161,60 @@ class App:
             return
 
         art_path = Path(art_path)
-        if HAS_PIL:
+        preview_path = art_path
+        temp_preview = None
+        if art_path.suffix.lower() == ".png_xbox":
+            temp_preview = art_path.with_name(f".{art_path.stem}_preview.png")
             try:
-                with Image.open(art_path) as im:
-                    orig_size = im.size
-                    thumb = im.convert("RGBA").resize((220, 220), Image.Resampling.LANCZOS)
-                self._art_photo = tk.PhotoImage(thumb)
-                self.art_canvas.config(image=self._art_photo, text="", width=220, height=220)
-                tag = " (pending replacement)" if has_custom else ""
-                self.art_meta_label.config(
-                    text=f"{art_path.name} · {orig_size[0]}×{orig_size[1]}{tag}"
-                )
-                return
+                _run_albumart("decode", art_path, temp_preview)
+                preview_path = temp_preview
             except Exception as exc:
-                self.art_canvas.config(image="", text=f"Preview error:\n{exc}", width=28, height=13)
+                self.art_canvas.config(image="", text=f"Decode error:\n{exc}", width=28, height=13)
                 self.art_meta_label.config(text=art_path.name)
                 return
 
-        if art_path.suffix.lower() == ".png":
-            try:
-                raw = tk.PhotoImage(file=str(art_path))
-                scale = max(1, raw.width() // 220)
-                self._art_photo = raw.subsample(scale, scale) if scale > 1 else raw
-                self.art_canvas.config(image=self._art_photo, text="", width=220, height=220)
-                tag = " (pending replacement)" if has_custom else ""
-                self.art_meta_label.config(text=f"{art_path.name}{tag}")
-                return
-            except Exception:
-                pass
+        try:
+            if HAS_PIL:
+                try:
+                    with Image.open(preview_path) as im:
+                        orig_size = im.size
+                        thumb = im.convert("RGBA").resize((220, 220), Image.Resampling.LANCZOS)
+                        if ImageTk is not None:
+                            self._art_photo = ImageTk.PhotoImage(thumb)
+                        else:
+                            tmp_thumb = preview_path.with_name(f".{preview_path.stem}_thumb.png")
+                            try:
+                                thumb.save(tmp_thumb, format="PNG")
+                                self._art_photo = tk.PhotoImage(file=str(tmp_thumb))
+                            finally:
+                                with suppress(OSError):
+                                    tmp_thumb.unlink()
+                    self.art_canvas.config(image=self._art_photo, text="", width=220, height=220)
+                    tag = " (pending replacement)" if has_custom else ""
+                    self.art_meta_label.config(
+                        text=f"{art_path.name} · {orig_size[0]}×{orig_size[1]}{tag}"
+                    )
+                    return
+                except Exception as exc:
+                    self.art_canvas.config(image="", text=f"Preview error:\n{exc}", width=28, height=13)
+                    self.art_meta_label.config(text=art_path.name)
+                    return
+
+            if preview_path.suffix.lower() == ".png":
+                try:
+                    raw = tk.PhotoImage(file=str(preview_path))
+                    scale = max(1, raw.width() // 220)
+                    self._art_photo = raw.subsample(scale, scale) if scale > 1 else raw
+                    self.art_canvas.config(image=self._art_photo, text="", width=220, height=220)
+                    tag = " (pending replacement)" if has_custom else ""
+                    self.art_meta_label.config(text=f"{art_path.name}{tag}")
+                    return
+                except Exception:
+                    pass
+        finally:
+            if temp_preview and temp_preview.exists():
+                with suppress(OSError):
+                    temp_preview.unlink()
 
         self.art_canvas.config(
             image="",
@@ -1182,7 +1230,7 @@ class App:
         picked = filedialog.askopenfilename(
             title="Choose replacement album art",
             filetypes=[
-                ("Images", "*.png *.jpg *.jpeg *.bmp *.webp"),
+                ("Images", "*.png *.jpg *.jpeg *.bmp *.webp *.png_xbox *.dds"),
                 ("All files", "*.*"),
             ],
         )
@@ -1932,20 +1980,19 @@ class App:
         custom_art = song.get("custom_art")
         if custom_art and Path(custom_art).is_file():
             custom_art = Path(custom_art)
-            existing_art = metadata.get("file-album-art") or "cover.png"
-            base_name = re.sub(r"_(xbox|ps3|wii)$", "", str(existing_art), flags=re.IGNORECASE)
-            target_art = yaml_path.parent / (base_name if base_name.lower().endswith(".png") else "cover.png")
+            target_xbox = yaml_path.parent / "cover.png_xbox"
+            target_png = yaml_path.parent / "cover.png"
 
-            if HAS_PIL:
-                with Image.open(custom_art) as im:
-                    im.convert("RGBA").save(target_art, format="PNG")
+            if custom_art.suffix.lower() == ".png_xbox":
+                shutil.copy2(custom_art, target_xbox)
+                _run_albumart("decode", target_xbox, target_png)
             else:
-                target_art = yaml_path.parent / f"cover{custom_art.suffix.lower()}"
-                shutil.copy2(custom_art, target_art)
+                _run_albumart("encode", custom_art, target_xbox)
+                _run_albumart("decode", target_xbox, target_png)
 
-            metadata["file-album-art"] = target_art.name
-            song["art_file"] = target_art.name
-            song["art_path"] = target_art
+            metadata["file-album-art"] = target_png.name
+            song["art_file"] = target_png.name
+            song["art_path"] = target_png
 
         global_section = data.get("global")
         if isinstance(global_section, dict):
