@@ -598,7 +598,7 @@ class App:
         self.root.bind("<Control-S>", lambda e: self.save_all())
         self.root.bind("<Control-f>", lambda e: self.search_entry.focus_set())
         self.root.bind("<Control-F>", lambda e: self.search_entry.focus_set())
-        self.root.bind("<F5>", lambda e: self.clear_list())
+        self.root.bind("<F5>", lambda e: self.clear_list(force_cleanup=True))
 
     # ── Styles ─────────────────────────────────────────────────────────────
     def _setup_styles(self):
@@ -1079,15 +1079,18 @@ class App:
     def _clear_search(self):
         self.search_var.set("")
 
-    def clear_list(self):
-        if self.busy or not self.songs:
+    def clear_list(self, force_cleanup: bool = False):
+        if self.busy or (not self.songs and not self.import_dirs and not force_cleanup):
             return
-        if any(_is_song_dirty(s) for s in self.songs):
+        if self.songs and any(_is_song_dirty(s) for s in self.songs):
             if not messagebox.askyesno(
                 APP_NAME,
                 "Some songs have unsaved changes.\n\nClear the list anyway?",
             ):
                 return
+
+        removed, errors = self.cleanup_import_dirs(log_result=False)
+
         self.songs.clear()
         self.import_dirs.clear()
         self.folder = None
@@ -1104,6 +1107,10 @@ class App:
         self.progress["value"] = 0
         self.status.config(text="List cleared")
         self.log_message("🧹  Cleared song list (F5)", "info")
+        if removed:
+            self.log_message(f"🧹  Cleaned up {removed} _import folder(s)", "ok")
+        for err in errors:
+            self.log_message(f"⚠  Cleanup failed for {err}", "warn")
 
     def _on_search(self, *_):
         self._filter = self.search_var.get().strip().lower()
@@ -2253,8 +2260,13 @@ def main():
     except Exception:
         pass
 
-    App(root)
-    root.mainloop()
+    app = App(root)
+    try:
+        root.mainloop()
+    finally:
+        if not app._quitting:
+            with suppress(Exception):
+                app.cleanup_import_dirs(log_result=False)
 
 
 if __name__ == "__main__":
