@@ -82,8 +82,6 @@ COLORS = {
 }
 
 
-
-
 class ToolTip:
     def __init__(self, widget, text, delay=450):
         self.widget = widget
@@ -224,6 +222,8 @@ class App:
         self.busy = False
         self._quitting = False
         self._filter = ""
+        self._sort_col = None
+        self._sort_reverse = False
         self._art_photo = None
         self._selected_song = None
 
@@ -442,7 +442,7 @@ class App:
 
         ttk.Label(
             toolbar,
-            text="Double-click any cell to edit  ·  Select a song to inspect/replace album art",
+            text="Click headers to sort  ·  Double-click any cell to edit  ·  Select a song for album art",
             style="Subtitle.TLabel",
         ).pack(side="left")
 
@@ -520,6 +520,7 @@ class App:
             "author": "Author",
             "year": "Year",
         }
+        self._heading_labels = headings
         widths = {
             "filename": 210,
             "artist": 170,
@@ -542,7 +543,12 @@ class App:
         }
 
         for col in columns:
-            self.table.heading(col, text=headings[col], anchor="w")
+            self.table.heading(
+                col,
+                text=headings[col],
+                anchor="w",
+                command=lambda c=col: self.sort_by(c),
+            )
             self.table.column(
                 col,
                 width=widths[col],
@@ -585,6 +591,24 @@ class App:
             relief="flat",
         )
         self.art_canvas.pack(pady=(10, 8))
+
+        self.art_menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=COLORS["surface2"],
+            fg=COLORS["text"],
+            activebackground=COLORS["accent"],
+            activeforeground="#ffffff",
+            relief="flat",
+            borderwidth=1,
+        )
+        self.art_menu.add_command(label="Export album art…", command=self.export_album_art)
+        self.art_menu.add_command(label="Replace album art…", command=self.replace_album_art)
+        self.art_menu.add_separator()
+        self.art_menu.add_command(label="Revert art", command=self.revert_album_art)
+
+        self.art_canvas.bind("<Button-3>", self._show_art_menu)
+        self.art_canvas.bind("<Control-Button-1>", self._show_art_menu)
 
         self.art_meta_label = tk.Label(
             art_panel,
@@ -675,7 +699,7 @@ class App:
         ToolTip(
             self.save_button,
             "Write edited metadata & album art, rebuild every CON file in parallel\n"
-            "Cleans up *_import folders after saving\n(Ctrl+S)",
+            "_import folders stay cached for re-saves; press F5 or quit to clean up\n(Ctrl+S)",
         )
 
     def _setup_dnd(self):
@@ -735,6 +759,8 @@ class App:
         self.songs.clear()
         self.import_dirs.clear()
         self.folder = None
+        self._sort_col = None
+        self._sort_reverse = False
         self._selected_song = None
         self._render_art_preview(None)
         self.table.delete(*self.table.get_children())
@@ -757,6 +783,33 @@ class App:
         self._filter = self.search_var.get().strip().lower()
         self._refresh_table()
 
+    def sort_by(self, col: str):
+        if self._sort_col == col:
+            self._sort_reverse = not self._sort_reverse
+        else:
+            self._sort_col = col
+            self._sort_reverse = False
+        self._apply_sort()
+        self._refresh_table()
+
+    @staticmethod
+    def _sort_key(song: dict, col: str):
+        if col == "filename":
+            raw = song["original"].name.lower()
+            return (0, raw)
+        raw = str(song.get(col, "") or "").strip()
+        if col in ("track_number", "year"):
+            if raw.isdigit():
+                return (0, int(raw))
+            return (1, float("inf")) if not raw else (1, raw.lower())
+        return (0, raw.lower())
+
+    def _apply_sort(self):
+        if not self._sort_col:
+            return
+        col = self._sort_col
+        self.songs.sort(key=lambda s: self._sort_key(s, col), reverse=self._sort_reverse)
+
     def _song_values(self, song: dict) -> tuple:
         dirty = _is_song_dirty(song)
         prefix = "* " if dirty else ""
@@ -772,6 +825,13 @@ class App:
         )
 
     def _refresh_table(self):
+        for col, label in self._heading_labels.items():
+            if col == self._sort_col:
+                arrow = " ▼" if self._sort_reverse else " ▲"
+                self.table.heading(col, text=f"{label}{arrow}")
+            else:
+                self.table.heading(col, text=label)
+
         self.table.delete(*self.table.get_children())
         visible = 0
         for song in self.songs:
@@ -822,7 +882,68 @@ class App:
         if item and self.table.exists(item):
             self.table.item(item, values=self._song_values(song))
 
-    # ── Album art preview & replacement ────────────────────────────────────
+    # ── Album art preview, export & replacement ────────────────────────────
+    def _show_art_menu(self, event):
+        song = self._selected_song
+        has_song = song is not None and not self.busy
+        art_path = (song.get("custom_art") or song.get("art_path")) if song else None
+        has_art = bool(has_song and art_path and Path(art_path).is_file())
+        has_custom = bool(has_song and song.get("custom_art"))
+
+        self.art_menu.entryconfig("Export album art…", state="normal" if has_art else "disabled")
+        self.art_menu.entryconfig("Replace album art…", state="normal" if has_song else "disabled")
+        self.art_menu.entryconfig("Revert art", state="normal" if has_custom else "disabled")
+
+        try:
+            self.art_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.art_menu.grab_release()
+
+    def export_album_art(self):
+        if self.busy or not self._selected_song:
+            return
+        song = self._selected_song
+        art_path = song.get("custom_art") or song.get("art_path")
+        if not art_path or not Path(art_path).is_file():
+            messagebox.showinfo(APP_NAME, "No album art available to export for this song.")
+            return
+
+        src = Path(art_path)
+        stem = song["original"].stem
+        for suffix in (".rb3con", "_rb3con", ".con"):
+            if stem.lower().endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+
+        default_name = f"{stem}_cover.png" if src.suffix.lower() == ".png_xbox" else f"{stem}_cover{src.suffix}"
+        dest = filedialog.asksaveasfilename(
+            title="Export album art",
+            initialfile=default_name,
+            filetypes=[
+                ("PNG image", "*.png"),
+                ("JPEG image", "*.jpg *.jpeg"),
+                ("Xbox PNG", "*.png_xbox"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not dest:
+            return
+
+        dest_path = Path(dest)
+        try:
+            src_is_xbox = src.suffix.lower() == ".png_xbox"
+            dst_is_xbox = dest_path.suffix.lower() == ".png_xbox"
+            if src_is_xbox and not dst_is_xbox:
+                _run_albumart("decode", src, dest_path)
+            elif not src_is_xbox and dst_is_xbox:
+                _run_albumart("encode", src, dest_path)
+            else:
+                shutil.copy2(src, dest_path)
+            self.log_message(f"💾  Exported album art → {dest_path}", "ok")
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Failed to export album art:\n{exc}")
+            self.log_message(f"✗  Export failed for {song['original'].name}: {exc}", "fail")
+
     def _on_select_song(self, _event=None):
         sel = self.table.selection()
         if not sel:
@@ -1529,6 +1650,9 @@ class App:
                     self.status.config(text=event[1])
 
                 elif kind == "import_done":
+                    if self._sort_col:
+                        self._apply_sort()
+                        self._refresh_table()
                     self._set_busy(False)
                     n = len(self.songs)
                     self.status.config(text=f"Loaded {n} song{'s' if n != 1 else ''}")
@@ -1648,7 +1772,7 @@ class App:
         editor.bind("<FocusOut>", finish)
         editor.bind("<Escape>", lambda e: editor.destroy())
 
-    # ── Save / async parallel rebuild + cleanup ────────────────────────────
+    # ── Save / async parallel rebuild (keeps _import until F5 / quit) ────
     def save_all(self):
         if self.busy or not self.songs:
             return
@@ -1687,7 +1811,7 @@ class App:
             f"Rebuild and overwrite {len(dirty_songs)} modified CON file(s)?\n"
             f"{skip_note}\n"
             "Backups are kept until every replacement succeeds.\n"
-            "_import folders will be deleted after saving.",
+            "_import folders are kept until you press F5 or quit.",
             icon="warning",
         )
         if not confirmed:
@@ -1846,7 +1970,6 @@ class App:
                     except Exception as exc:
                         failures.append((song["original"].name, str(exc)))
                         self.events.put(("log", f"✗  Skipping {song['original'].name}: {exc}", "fail"))
-                        # Remove unused backup for this failed song
                         bak = backups.pop(song["original"], None)
                         if bak and bak.exists():
                             with suppress(OSError):
@@ -1868,16 +1991,9 @@ class App:
                 song["baseline"] = _metadata_snapshot(song)
 
             shutil.rmtree(backup_root, ignore_errors=True)
-            if not failures:
-                self.cleanup_import_dirs(log_result=True)
-            else:
-                self.events.put(
-                    (
-                        "log",
-                        f"ℹ  Kept _import folders because {len(failures)} song(s) failed and were skipped.",
-                        "warn",
-                    )
-                )
+            self.events.put(
+                ("log", "ℹ  Kept _import folders (cleaned up on F5 or quit).", "info")
+            )
 
             summary = (
                 f"Rebuilt and replaced {len(replaced)} of {total} modified CON file(s)."
@@ -1886,8 +2002,6 @@ class App:
                 fail_lines = "\n".join(f"• {name}: {err}" for name, err in failures[:10])
                 extra = f"\n…and {len(failures) - 10} more." if len(failures) > 10 else ""
                 summary += f"\nSkipped {len(failures)} song(s) due to errors:\n{fail_lines}{extra}"
-            else:
-                summary += " Cleaned up _import folders!"
 
             self.events.put(("save_done", summary))
 
