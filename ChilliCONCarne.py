@@ -1253,6 +1253,34 @@ class App:
         self._render_art_preview(song)
         self.log_message(f"🖼  Queued album art {new_art.name} for {song['original'].name}", "info")
 
+        artist = song.get("artist", "").strip()
+        album = song.get("album", "").strip()
+        if not (artist and album):
+            return
+
+        matches = [
+            s
+            for s in self.songs
+            if s is not song
+            and _artists_match(s.get("artist", ""), artist)
+            and _albums_match(s.get("album", ""), album)
+        ]
+        if not matches:
+            return
+
+        if messagebox.askyesno(
+            APP_NAME,
+            f"Found {len(matches)} other track(s) from the same album:\n\n"
+            f"{artist} – {album}\n\n"
+            f"Would you like to apply “{new_art.name}” to those tracks as well?",
+        ):
+            for other in matches:
+                other["custom_art"] = new_art
+            self.log_message(
+                f"🖼  Queued album art {new_art.name} for {len(matches)} other track(s) on {artist} – {album}",
+                "info",
+            )
+
     def revert_album_art(self):
         if self.busy or not self._selected_song:
             return
