@@ -1085,9 +1085,7 @@ class App:
         if any(_is_song_dirty(s) for s in self.songs):
             if not messagebox.askyesno(
                 APP_NAME,
-                "Some songs have unsaved changes.
-
-Clear the list anyway?",
+                "Some songs have unsaved changes.\n\nClear the list anyway?",
             ):
                 return
         self.songs.clear()
