@@ -53,15 +53,12 @@ ChilliCONCarne calls Onyx as a subprocess:
 
 1. Install Onyx from <https://github.com/mtolly/onyx/releases> and make sure `onyx` is installed to (available on) your `PATH`.
 2. Get this repository.
-3. Create a virtual environment and activate it:
-   - Windows: `python -m venv .venv`, then `.\.venv\Scripts\Activate.ps1`
-   - Linux/macOS: `python -m venv .venv`, then `source .venv/bin/activate`
-4. Install the Python dependencies: `python -m pip install -r requirements.txt` (PyYAML). Optionally `python -m pip install tkinterdnd2 Pillow`.
-5. Run: `python ChilliCONCarne.py`.
+3. Install the Python dependencies: `python -m pip install -r requirements.txt` (PyYAML). Optionally `python -m pip install tkinterdnd2 Pillow`.
+4. Run `run.bat` (Windows) or `python ChilliCONCarne.py`.
 
 ## Usage
 
-1. Run `python ChilliCONCarne.py`. The main window opens.
+1. Run `run.bat` (Windows) or `python ChilliCONCarne.py`. The main window opens.
 2. Load CON files:
    - `➕ Add files` — select specific `.rb3con` / `_rb3con` / `.con` files.
    - `📁 Choose folder` — open a folder containing CON files (scanned recursively).
