@@ -1834,34 +1834,62 @@ class App:
             total = len(target_songs)
             completed = 0
 
+            failures = []
+            succeeded_songs = []
+
             with ThreadPoolExecutor(max_workers=MAX_BUILD_WORKERS) as pool:
                 futures = {pool.submit(self._build_one, s): s for s in target_songs}
                 for fut in as_completed(futures):
                     song = futures[fut]
-                    output = fut.result()
-                    outputs[song["original"]] = output
-                    completed += 1
-                    self.events.put(("log", f"✓  Built {completed}/{total}  {song['original'].name}", "ok"))
-                    self.events.put(("progress", completed, total))
-                    self.events.put(("status", f"Building {completed} / {total}…"))
+                    try:
+                        output = fut.result()
+                    except Exception as exc:
+                        failures.append((song["original"].name, str(exc)))
+                        self.events.put(("log", f"✗  Skipping {song['original'].name}: {exc}", "fail"))
+                        # Remove unused backup for this failed song
+                        bak = backups.pop(song["original"], None)
+                        if bak and bak.exists():
+                            with suppress(OSError):
+                                bak.unlink()
+                    else:
+                        outputs[song["original"]] = output
+                        succeeded_songs.append(song)
+                        completed += 1
+                        self.events.put(("log", f"✓  Built {completed}/{total}  {song['original'].name}", "ok"))
+                    self.events.put(("progress", len(outputs) + len(failures), total))
+                    self.events.put(("status", f"Building {len(outputs) + len(failures)} / {total}…"))
 
             for original, output in outputs.items():
                 os.replace(output, original)
                 replaced.append(original)
 
-            for song in target_songs:
+            for song in succeeded_songs:
                 song["custom_art"] = None
                 song["baseline"] = _metadata_snapshot(song)
 
             shutil.rmtree(backup_root, ignore_errors=True)
-            self.cleanup_import_dirs(log_result=True)
-
-            self.events.put(
-                (
-                    "save_done",
-                    f"Successfully rebuilt, replaced {len(replaced)} modified CON file(s), and cleaned up _import folders!",
+            if not failures:
+                self.cleanup_import_dirs(log_result=True)
+            else:
+                self.events.put(
+                    (
+                        "log",
+                        f"ℹ  Kept _import folders because {len(failures)} song(s) failed and were skipped.",
+                        "warn",
+                    )
                 )
+
+            summary = (
+                f"Rebuilt and replaced {len(replaced)} of {total} modified CON file(s)."
             )
+            if failures:
+                fail_lines = "\n".join(f"• {name}: {err}" for name, err in failures[:10])
+                extra = f"\n…and {len(failures) - 10} more." if len(failures) > 10 else ""
+                summary += f"\nSkipped {len(failures)} song(s) due to errors:\n{fail_lines}{extra}"
+            else:
+                summary += " Cleaned up _import folders!"
+
+            self.events.put(("save_done", summary))
 
         except Exception as exc:
             rollback_errors = []
