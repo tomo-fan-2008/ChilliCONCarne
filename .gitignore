@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# App-generated files
+*_import/
+*_chilliconcarne_rebuilt.rb3con
+.chilliconcarne_backup_*/

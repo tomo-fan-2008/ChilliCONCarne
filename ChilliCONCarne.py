@@ -3,6 +3,7 @@
 ChilliCONCarne – modern UI for bulk-editing Rock Band CON metadata via Onyx.
 Optional MusicBrainz integration for automatic album track-number lookup.
 Optional tkinterdnd2 support for dragging specific CON files without scanning a folder.
+Optional Pillow support for displaying and replacing album art previews.
 """
 
 import os
@@ -35,10 +36,18 @@ except ImportError:
     TkinterDnD = None
     HAS_DND = False
 
+try:
+    from PIL import Image
+    HAS_PIL = True
+except ImportError:
+    Image = None
+    HAS_PIL = False
+
 
 APP_NAME = "ChilliCONCarne"
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 EXTENSIONS = (".rb3con", "_rb3con", ".con")
+ART_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
 IMPORT_TIMEOUT = 10
 IMPORT_INTERVAL = 0.25
 
@@ -268,7 +277,6 @@ class MusicBrainzClient:
         if releases:
             return releases
 
-        # Fallback: looser query without strict phrase quotes
         fallback_query = f"{q_artist} {q_album}".strip()
         if fallback_query:
             fallback_data = self._get_json(
@@ -375,7 +383,6 @@ class MusicBrainzClient:
             return record
 
         except Exception:
-            # Do NOT add transient network/503 errors to _failed_albums.
             raise
 
     def match_title_on_album(self, album_record: dict, title: str) -> list[dict]:
@@ -492,12 +499,38 @@ def _is_con_file(path: Path) -> bool:
     return path.is_file() and path.name.lower().endswith(EXTENSIONS)
 
 
+def _is_art_file(path: Path) -> bool:
+    return path.is_file() and path.name.lower().endswith(ART_EXTENSIONS)
+
+
+def _resolve_art_path(yaml_path: Path, art_name: str | None) -> Path | None:
+    if not art_name:
+        return None
+    p = Path(art_name)
+    if p.is_absolute() and p.is_file():
+        return p
+    candidate = yaml_path.parent / art_name
+    if candidate.is_file():
+        return candidate
+    # Fallback for Onyx Xbox/PS3 texture filenames like cover.png_xbox
+    base = re.sub(r"_(xbox|ps3|wii)$", "", art_name, flags=re.IGNORECASE)
+    if base != art_name:
+        c2 = yaml_path.parent / base
+        if c2.is_file():
+            return c2
+    for fallback in ("cover.png", "cover.jpg", "art.png", "art.jpg"):
+        c3 = yaml_path.parent / fallback
+        if c3.is_file():
+            return c3
+    return None
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.root.title(f"{APP_NAME}  ·  {APP_VERSION}")
-        self.root.geometry("1180x720")
-        self.root.minsize(860, 520)
+        self.root.geometry("1340x760")
+        self.root.minsize(980, 560)
         self.root.configure(bg=COLORS["bg"])
 
         try:
@@ -512,6 +545,8 @@ class App:
         self.busy = False
         self._quitting = False
         self._filter = ""
+        self._art_photo = None
+        self._selected_song = None
 
         self._setup_styles()
         self.build_ui()
@@ -667,7 +702,7 @@ class App:
         ttk.Label(title_row, text=APP_NAME, style="Title.TLabel").pack(side="left")
         ttk.Label(
             left_header,
-            text="Edit metadata → rebuild CON files with Onyx (drag CON files in anytime)",
+            text="Edit metadata & album art → rebuild CON files with Onyx",
             style="Subtitle.TLabel",
         ).pack(anchor="w", padx=(42, 0), pady=(2, 0))
 
@@ -727,7 +762,7 @@ class App:
 
         ttk.Label(
             toolbar,
-            text="Double-click any cell to edit  ·  Track number must be a positive integer",
+            text="Double-click any cell to edit  ·  Select a song to inspect/replace album art",
             style="Subtitle.TLabel",
         ).pack(side="left")
 
@@ -771,9 +806,9 @@ class App:
 
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", self._on_search)
-        self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=28)
+        self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=26)
         self.search_entry.pack(side="left")
-        ToolTip(self.search_entry, "Filter by artist, track, album or filename\n(Ctrl+F)")
+        ToolTip(self.search_entry, "Filter by artist, track, album, genre, author, year or filename\n(Ctrl+F)")
 
         clear_btn = ttk.Button(
             search_frame,
@@ -785,10 +820,14 @@ class App:
         clear_btn.pack(side="left", padx=(4, 0))
         ToolTip(clear_btn, "Clear filter")
 
-        table_frame = ttk.Frame(self.root, style="Surface.TFrame")
-        table_frame.pack(fill="both", expand=True, padx=16, pady=(8, 0))
+        # Main split: table on left, album art inspector on right
+        main_pane = ttk.Frame(self.root, style="TFrame")
+        main_pane.pack(fill="both", expand=True, padx=16, pady=(8, 0))
 
-        columns = ("filename", "artist", "track", "album", "track_number")
+        table_frame = ttk.Frame(main_pane, style="Surface.TFrame")
+        table_frame.pack(side="left", fill="both", expand=True)
+
+        columns = ("filename", "artist", "track", "album", "track_number", "genre", "author", "year")
         self.table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
 
         headings = {
@@ -797,18 +836,39 @@ class App:
             "track": "Track",
             "album": "Album",
             "track_number": "#",
+            "genre": "Genre",
+            "author": "Author",
+            "year": "Year",
         }
-        widths = {"filename": 240, "artist": 200, "track": 200, "album": 280, "track_number": 70}
-        anchors = {"filename": "w", "artist": "w", "track": "w", "album": "w", "track_number": "center"}
+        widths = {
+            "filename": 210,
+            "artist": 170,
+            "track": 170,
+            "album": 200,
+            "track_number": 55,
+            "genre": 120,
+            "author": 120,
+            "year": 75,
+        }
+        anchors = {
+            "filename": "w",
+            "artist": "w",
+            "track": "w",
+            "album": "w",
+            "track_number": "center",
+            "genre": "w",
+            "author": "w",
+            "year": "center",
+        }
 
         for col in columns:
             self.table.heading(col, text=headings[col], anchor="w")
             self.table.column(
                 col,
                 width=widths[col],
-                minwidth=60,
+                minwidth=55,
                 anchor=anchors[col],
-                stretch=(col != "track_number"),
+                stretch=(col not in ("track_number", "year")),
             )
 
         vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview, style="Vertical.TScrollbar")
@@ -816,9 +876,65 @@ class App:
         self.table.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
+        self.table.bind("<<TreeviewSelect>>", self._on_select_song)
         self.table.bind("<Double-1>", self.edit_cell)
         self.table.tag_configure("odd", background=COLORS["row_alt"])
         self.table.tag_configure("even", background=COLORS["surface"])
+
+        # Album art panel
+        art_panel = ttk.Frame(main_pane, style="Surface.TFrame", padding=14)
+        art_panel.pack(side="right", fill="y", padx=(12, 0))
+        art_panel.configure(width=250)
+
+        ttk.Label(
+            art_panel,
+            text="Album Art",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w")
+
+        self.art_canvas = tk.Label(
+            art_panel,
+            text="No song selected",
+            width=28,
+            height=13,
+            bg=COLORS["surface2"],
+            fg=COLORS["text_muted"],
+            font=("Segoe UI", 9),
+            relief="flat",
+        )
+        self.art_canvas.pack(pady=(10, 8))
+
+        self.art_meta_label = tk.Label(
+            art_panel,
+            text="",
+            bg=COLORS["surface"],
+            fg=COLORS["text_dim"],
+            font=("Segoe UI", 8),
+            wraplength=220,
+            justify="center",
+        )
+        self.art_meta_label.pack(pady=(0, 8))
+
+        self.replace_art_btn = ttk.Button(
+            art_panel,
+            text="🖼  Replace album art",
+            command=self.replace_album_art,
+            style="TButton",
+            state="disabled",
+        )
+        self.replace_art_btn.pack(fill="x", pady=(0, 6))
+        ToolTip(self.replace_art_btn, "Choose a PNG/JPG/BMP/WEBP image to replace the selected song's album art")
+
+        self.reset_art_btn = ttk.Button(
+            art_panel,
+            text="↺  Revert art",
+            command=self.revert_album_art,
+            style="Ghost.TButton",
+            state="disabled",
+        )
+        self.reset_art_btn.pack(fill="x")
 
         prog_frame = ttk.Frame(self.root, padding=(16, 8, 16, 0))
         prog_frame.pack(fill="x")
@@ -878,7 +994,7 @@ class App:
         self.save_button.pack(side="right")
         ToolTip(
             self.save_button,
-            "Write edited metadata and rebuild every CON file in parallel\n"
+            "Write edited metadata & album art, rebuild every CON file in parallel\n"
             "Cleans up *_import folders after saving\n(Ctrl+S)",
         )
 
@@ -895,6 +1011,11 @@ class App:
                 widget.dnd_bind("<<Drop>>", self._on_drop_files)
             except Exception:
                 pass
+        try:
+            self.art_canvas.drop_target_register(DND_FILES)
+            self.art_canvas.dnd_bind("<<Drop>>", self._on_drop_art)
+        except Exception:
+            pass
 
     # ── Helpers ────────────────────────────────────────────────────────────
     @staticmethod
@@ -923,37 +1044,30 @@ class App:
         self._filter = self.search_var.get().strip().lower()
         self._refresh_table()
 
+    def _song_values(self, song: dict) -> tuple:
+        return (
+            song["original"].name,
+            song["artist"],
+            song["track"],
+            song["album"],
+            song["track_number"],
+            song["genre"],
+            song["author"],
+            song["year"],
+        )
+
     def _refresh_table(self):
         self.table.delete(*self.table.get_children())
         visible = 0
         for song in self.songs:
             if self._filter:
-                haystack = " ".join(
-                    [
-                        song["original"].name,
-                        song["artist"],
-                        song["track"],
-                        song["album"],
-                        song["track_number"],
-                    ]
-                ).lower()
+                haystack = " ".join(str(v) for v in self._song_values(song)).lower()
                 if self._filter not in haystack:
                     song["item"] = None
                     continue
 
             tag = "even" if visible % 2 == 0 else "odd"
-            item = self.table.insert(
-                "",
-                "end",
-                values=(
-                    song["original"].name,
-                    song["artist"],
-                    song["track"],
-                    song["album"],
-                    song["track_number"],
-                ),
-                tags=(tag,),
-            )
+            item = self.table.insert("", "end", values=self._song_values(song), tags=(tag,))
             song["item"] = item
             visible += 1
 
@@ -975,6 +1089,14 @@ class App:
             self.save_button.config(state="normal")
         else:
             self.save_button.config(state="disabled")
+        if not busy and self._selected_song is not None:
+            self.replace_art_btn.config(state="normal")
+            self.reset_art_btn.config(
+                state="normal" if self._selected_song.get("custom_art") else "disabled"
+            )
+        else:
+            self.replace_art_btn.config(state="disabled")
+            self.reset_art_btn.config(state="disabled")
         if status is not None:
             self.status.config(text=status)
 
@@ -984,6 +1106,111 @@ class App:
         item = song.get("item")
         if item and self.table.exists(item):
             self.table.set(item, "track_number", value)
+
+    # ── Album art preview & replacement ────────────────────────────────────
+    def _on_select_song(self, _event=None):
+        sel = self.table.selection()
+        if not sel:
+            self._selected_song = None
+            self._render_art_preview(None)
+            return
+        item = sel[0]
+        song = next((s for s in self.songs if s.get("item") == item), None)
+        self._selected_song = song
+        self._render_art_preview(song)
+
+    def _render_art_preview(self, song: dict | None):
+        self._art_photo = None
+        if not song:
+            self.art_canvas.config(image="", text="No song selected", width=28, height=13)
+            self.art_meta_label.config(text="")
+            self.replace_art_btn.config(state="disabled")
+            self.reset_art_btn.config(state="disabled")
+            return
+
+        self.replace_art_btn.config(state="normal" if not self.busy else "disabled")
+        has_custom = bool(song.get("custom_art"))
+        self.reset_art_btn.config(state="normal" if (has_custom and not self.busy) else "disabled")
+
+        art_path = song.get("custom_art") or song.get("art_path")
+        if not art_path or not Path(art_path).is_file():
+            self.art_canvas.config(image="", text="No album art found", width=28, height=13)
+            self.art_meta_label.config(text=song.get("art_file") or "")
+            return
+
+        art_path = Path(art_path)
+        if HAS_PIL:
+            try:
+                with Image.open(art_path) as im:
+                    orig_size = im.size
+                    thumb = im.convert("RGBA").resize((220, 220), Image.Resampling.LANCZOS)
+                self._art_photo = tk.PhotoImage(thumb)
+                self.art_canvas.config(image=self._art_photo, text="", width=220, height=220)
+                tag = " (pending replacement)" if has_custom else ""
+                self.art_meta_label.config(
+                    text=f"{art_path.name} · {orig_size[0]}×{orig_size[1]}{tag}"
+                )
+                return
+            except Exception as exc:
+                self.art_canvas.config(image="", text=f"Preview error:\n{exc}", width=28, height=13)
+                self.art_meta_label.config(text=art_path.name)
+                return
+
+        if art_path.suffix.lower() == ".png":
+            try:
+                raw = tk.PhotoImage(file=str(art_path))
+                scale = max(1, raw.width() // 220)
+                self._art_photo = raw.subsample(scale, scale) if scale > 1 else raw
+                self.art_canvas.config(image=self._art_photo, text="", width=220, height=220)
+                tag = " (pending replacement)" if has_custom else ""
+                self.art_meta_label.config(text=f"{art_path.name}{tag}")
+                return
+            except Exception:
+                pass
+
+        self.art_canvas.config(
+            image="",
+            text="Install Pillow for preview\n(replacement still works)",
+            width=28,
+            height=13,
+        )
+        self.art_meta_label.config(text=art_path.name)
+
+    def replace_album_art(self):
+        if self.busy or not self._selected_song:
+            return
+        picked = filedialog.askopenfilename(
+            title="Choose replacement album art",
+            filetypes=[
+                ("Images", "*.png *.jpg *.jpeg *.bmp *.webp"),
+                ("All files", "*.*"),
+            ],
+        )
+        if picked:
+            self._apply_custom_art(self._selected_song, Path(picked))
+
+    def _on_drop_art(self, event):
+        if self.busy or not self._selected_song:
+            return
+        raw_items = self.root.tk.splitlist(event.data)
+        for raw in raw_items:
+            p = Path(raw.strip("{}"))
+            if _is_art_file(p):
+                self._apply_custom_art(self._selected_song, p)
+                return
+        self.log_message("–  Dropped file is not a supported album art image", "warn")
+
+    def _apply_custom_art(self, song: dict, new_art: Path):
+        song["custom_art"] = new_art
+        self._render_art_preview(song)
+        self.log_message(f"🖼  Queued album art {new_art.name} for {song['original'].name}", "info")
+
+    def revert_album_art(self):
+        if self.busy or not self._selected_song:
+            return
+        self._selected_song["custom_art"] = None
+        self._render_art_preview(self._selected_song)
+        self.log_message(f"↺  Reverted album art for {self._selected_song['original'].name}", "info")
 
     # ── Cleanup ────────────────────────────────────────────────────────────
     def _collect_import_dirs(self) -> list[Path]:
@@ -1329,6 +1556,8 @@ class App:
         if mode == "replace":
             self.songs.clear()
             self.import_dirs.clear()
+            self._selected_song = None
+            self._render_art_preview(None)
             self.table.delete(*self.table.get_children())
             self._clear_log()
             self.search_var.set("")
@@ -1366,6 +1595,8 @@ class App:
 
         self.songs.clear()
         self.import_dirs.clear()
+        self._selected_song = None
+        self._render_art_preview(None)
         self.table.delete(*self.table.get_children())
         self._clear_log()
         self.count_label.config(text="")
@@ -1446,6 +1677,9 @@ class App:
             data = yaml.safe_load(f) or {}
 
         metadata = data.get("metadata") or {}
+        art_file = str(metadata.get("file-album-art", "") or "")
+        art_path = _resolve_art_path(yaml_path, art_file)
+
         song = {
             "original": original,
             "yaml": yaml_path,
@@ -1453,6 +1687,12 @@ class App:
             "track": str(metadata.get("title", "") or ""),
             "album": str(metadata.get("album", "") or ""),
             "track_number": str(metadata.get("track-number", "") or ""),
+            "genre": str(metadata.get("genre", "") or ""),
+            "author": str(metadata.get("author", "") or ""),
+            "year": str(metadata.get("year", "") or ""),
+            "art_file": art_file,
+            "art_path": art_path,
+            "custom_art": None,
             "item": None,
         }
         return song, import_dir
@@ -1490,31 +1730,12 @@ class App:
                     song = event[1]
                     self.songs.append(song)
                     if self._filter:
-                        haystack = " ".join(
-                            [
-                                song["original"].name,
-                                song["artist"],
-                                song["track"],
-                                song["album"],
-                                song["track_number"],
-                            ]
-                        ).lower()
+                        haystack = " ".join(str(v) for v in self._song_values(song)).lower()
                         if self._filter not in haystack:
                             continue
 
                     tag = "even" if len(self.table.get_children()) % 2 == 0 else "odd"
-                    item = self.table.insert(
-                        "",
-                        "end",
-                        values=(
-                            song["original"].name,
-                            song["artist"],
-                            song["track"],
-                            song["album"],
-                            song["track_number"],
-                        ),
-                        tags=(tag,),
-                    )
+                    item = self.table.insert("", "end", values=self._song_values(song), tags=(tag,))
                     song["item"] = item
 
                 elif kind == "log":
@@ -1529,17 +1750,10 @@ class App:
                     self.status.config(text=event[1])
 
                 elif kind == "import_done":
-                    self.busy = False
-                    self.add_files_btn.config(state="normal")
-                    self.folder_btn.config(state="normal")
-                    self.mb_one_btn.config(state="normal")
-                    self.mb_all_btn.config(state="normal")
-                    self.mb_refresh_btn.config(state="normal")
+                    self._set_busy(False)
                     n = len(self.songs)
                     self.status.config(text=f"Loaded {n} song{'s' if n != 1 else ''}")
                     self.count_label.config(text=f"{n} song{'s' if n != 1 else ''}" if n else "")
-                    if self.songs:
-                        self.save_button.config(state="normal")
                     self.progress["value"] = 0
 
                 elif kind == "mb_result":
@@ -1549,37 +1763,18 @@ class App:
                         self.events.put(("mb_done",))
 
                 elif kind == "mb_done":
-                    self.busy = False
-                    self.add_files_btn.config(state="normal")
-                    self.folder_btn.config(state="normal")
-                    self.mb_one_btn.config(state="normal")
-                    self.mb_all_btn.config(state="normal")
-                    self.mb_refresh_btn.config(state="normal")
-                    if self.songs:
-                        self.save_button.config(state="normal")
-                    self.status.config(text="Ready")
+                    self._set_busy(False, "Ready")
                     self.progress["value"] = 0
 
                 elif kind == "save_done":
-                    self.busy = False
-                    self.status.config(text="Ready")
-                    self.save_button.config(state="normal")
-                    self.add_files_btn.config(state="normal")
-                    self.folder_btn.config(state="normal")
-                    self.mb_one_btn.config(state="normal")
-                    self.mb_all_btn.config(state="normal")
-                    self.mb_refresh_btn.config(state="normal")
+                    self._set_busy(False, "Ready")
+                    if self._selected_song:
+                        self._selected_song["custom_art"] = None
+                        self._render_art_preview(self._selected_song)
                     messagebox.showinfo(APP_NAME, event[1])
 
                 elif kind == "save_failed":
-                    self.busy = False
-                    self.status.config(text="Save failed")
-                    self.save_button.config(state="normal")
-                    self.add_files_btn.config(state="normal")
-                    self.folder_btn.config(state="normal")
-                    self.mb_one_btn.config(state="normal")
-                    self.mb_all_btn.config(state="normal")
-                    self.mb_refresh_btn.config(state="normal")
+                    self._set_busy(False, "Save failed")
                     messagebox.showerror(APP_NAME, event[1])
 
                 elif kind == "quit_ready":
@@ -1658,17 +1853,15 @@ class App:
                     messagebox.showwarning(APP_NAME, "Track number must be a positive whole number.")
                     return
 
-            self.table.set(item, col_name, value)
-            key = {
-                "artist": "artist",
-                "track": "track",
-                "album": "album",
-                "track_number": "track_number",
-            }[col_name]
+            if col_name == "year" and value:
+                if not re.fullmatch(r"\d{4}", value):
+                    messagebox.showwarning(APP_NAME, "Year must be a 4-digit number (e.g., 2008).")
+                    return
 
+            self.table.set(item, col_name, value)
             for song in self.songs:
                 if song.get("item") == item:
-                    song[key] = value
+                    song[col_name] = value
                     break
 
         editor.bind("<Return>", finish)
@@ -1689,6 +1882,11 @@ class App:
                 except ValueError:
                     messagebox.showwarning(APP_NAME, f"Invalid track number for {song['original'].name}")
                     return
+
+            year_val = song["year"].strip()
+            if year_val and not re.fullmatch(r"\d{4}", year_val):
+                messagebox.showwarning(APP_NAME, f"Invalid year for {song['original'].name}")
+                return
 
         confirmed = messagebox.askyesno(
             APP_NAME,
@@ -1716,10 +1914,38 @@ class App:
         metadata["artist"] = song["artist"]
         metadata["title"] = song["track"]
         metadata["album"] = song["album"]
+        metadata["genre"] = song["genre"]
+        metadata["author"] = song["author"]
 
         track_number = song["track_number"].strip()
         if track_number:
             metadata["track-number"] = int(track_number)
+        else:
+            metadata.pop("track-number", None)
+
+        year_val = song["year"].strip()
+        if year_val:
+            metadata["year"] = int(year_val)
+        else:
+            metadata.pop("year", None)
+
+        custom_art = song.get("custom_art")
+        if custom_art and Path(custom_art).is_file():
+            custom_art = Path(custom_art)
+            existing_art = metadata.get("file-album-art") or "cover.png"
+            base_name = re.sub(r"_(xbox|ps3|wii)$", "", str(existing_art), flags=re.IGNORECASE)
+            target_art = yaml_path.parent / (base_name if base_name.lower().endswith(".png") else "cover.png")
+
+            if HAS_PIL:
+                with Image.open(custom_art) as im:
+                    im.convert("RGBA").save(target_art, format="PNG")
+            else:
+                target_art = yaml_path.parent / f"cover{custom_art.suffix.lower()}"
+                shutil.copy2(custom_art, target_art)
+
+            metadata["file-album-art"] = target_art.name
+            song["art_file"] = target_art.name
+            song["art_path"] = target_art
 
         global_section = data.get("global")
         if isinstance(global_section, dict):

@@ -1,0 +1,8 @@
+# Required Python dependencies
+pyyaml
+
+# Optional: enables drag & drop of CON files into the GUI
+# tkinterdnd2
+
+# Optional: enables album art previews and saving a replacement image as PNG
+# Pillow
