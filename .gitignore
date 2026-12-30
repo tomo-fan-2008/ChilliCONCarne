@@ -9,3 +9,10 @@ venv/
 *_import/
 *_chilliconcarne_rebuilt.rb3con
 .chilliconcarne_backup_*/
+# CON Files
+*_rb3con
+*.rb3con
+*.con
+*_con
+# album art
+*_cover.png
