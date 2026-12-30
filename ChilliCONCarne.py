@@ -507,6 +507,22 @@ def _is_art_file(path: Path) -> bool:
     return path.is_file() and path.name.lower().endswith(ART_EXTENSIONS)
 
 
+EDITABLE_FIELDS = ("artist", "track", "album", "track_number", "genre", "author", "year")
+
+
+def _metadata_snapshot(song: dict) -> dict[str, str]:
+    return {k: str(song.get(k, "") or "") for k in EDITABLE_FIELDS}
+
+
+def _is_song_dirty(song: dict) -> bool:
+    if song.get("custom_art"):
+        return True
+    baseline = song.get("baseline")
+    if not isinstance(baseline, dict):
+        return True
+    return _metadata_snapshot(song) != baseline
+
+
 def _run_albumart(command: str, input_path: Path, output_path: Path) -> None:
     """Invoke albumart.py via subprocess to encode or decode .png_xbox images."""
     if not ALBUMART_SCRIPT.is_file():
@@ -582,6 +598,7 @@ class App:
         self.root.bind("<Control-S>", lambda e: self.save_all())
         self.root.bind("<Control-f>", lambda e: self.search_entry.focus_set())
         self.root.bind("<Control-F>", lambda e: self.search_entry.focus_set())
+        self.root.bind("<F5>", lambda e: self.clear_list())
 
     # ── Styles ─────────────────────────────────────────────────────────────
     def _setup_styles(self):
@@ -1062,13 +1079,43 @@ class App:
     def _clear_search(self):
         self.search_var.set("")
 
+    def clear_list(self):
+        if self.busy or not self.songs:
+            return
+        if any(_is_song_dirty(s) for s in self.songs):
+            if not messagebox.askyesno(
+                APP_NAME,
+                "Some songs have unsaved changes.
+
+Clear the list anyway?",
+            ):
+                return
+        self.songs.clear()
+        self.import_dirs.clear()
+        self.folder = None
+        self._selected_song = None
+        self._render_art_preview(None)
+        self.table.delete(*self.table.get_children())
+        self.search_var.set("")
+        self.count_label.config(text="")
+        self.folder_label.config(
+            text="No folder or files loaded — drag CON files here, click “Add files”, or “Choose folder”",
+            fg=COLORS["text_muted"],
+        )
+        self.save_button.config(state="disabled")
+        self.progress["value"] = 0
+        self.status.config(text="List cleared")
+        self.log_message("🧹  Cleared song list (F5)", "info")
+
     def _on_search(self, *_):
         self._filter = self.search_var.get().strip().lower()
         self._refresh_table()
 
     def _song_values(self, song: dict) -> tuple:
+        dirty = _is_song_dirty(song)
+        prefix = "* " if dirty else ""
         return (
-            song["original"].name,
+            f"{prefix}{song['original'].name}",
             song["artist"],
             song["track"],
             song["album"],
@@ -1127,7 +1174,7 @@ class App:
         song["track_number"] = value
         item = song.get("item")
         if item and self.table.exists(item):
-            self.table.set(item, "track_number", value)
+            self.table.item(item, values=self._song_values(song))
 
     # ── Album art preview & replacement ────────────────────────────────────
     def _on_select_song(self, _event=None):
@@ -1250,6 +1297,9 @@ class App:
 
     def _apply_custom_art(self, song: dict, new_art: Path):
         song["custom_art"] = new_art
+        item = song.get("item")
+        if item and self.table.exists(item):
+            self.table.item(item, values=self._song_values(song))
         self._render_art_preview(song)
         self.log_message(f"🖼  Queued album art {new_art.name} for {song['original'].name}", "info")
 
@@ -1276,6 +1326,9 @@ class App:
         ):
             for other in matches:
                 other["custom_art"] = new_art
+                other_item = other.get("item")
+                if other_item and self.table.exists(other_item):
+                    self.table.item(other_item, values=self._song_values(other))
             self.log_message(
                 f"🖼  Queued album art {new_art.name} for {len(matches)} other track(s) on {artist} – {album}",
                 "info",
@@ -1285,6 +1338,9 @@ class App:
         if self.busy or not self._selected_song:
             return
         self._selected_song["custom_art"] = None
+        item = self._selected_song.get("item")
+        if item and self.table.exists(item):
+            self.table.item(item, values=self._song_values(self._selected_song))
         self._render_art_preview(self._selected_song)
         self.log_message(f"↺  Reverted album art for {self._selected_song['original'].name}", "info")
 
@@ -1771,6 +1827,7 @@ class App:
             "custom_art": None,
             "item": None,
         }
+        song["baseline"] = _metadata_snapshot(song)
         return song, import_dir
 
     def import_worker(self, files):
@@ -1844,6 +1901,7 @@ class App:
 
                 elif kind == "save_done":
                     self._set_busy(False, "Ready")
+                    self._refresh_table()
                     if self._selected_song:
                         self._selected_song["custom_art"] = None
                         self._render_art_preview(self._selected_song)
@@ -1934,10 +1992,10 @@ class App:
                     messagebox.showwarning(APP_NAME, "Year must be a 4-digit number (e.g., 2008).")
                     return
 
-            self.table.set(item, col_name, value)
             for song in self.songs:
                 if song.get("item") == item:
                     song[col_name] = value
+                    self.table.item(item, values=self._song_values(song))
                     break
 
         editor.bind("<Return>", finish)
@@ -1964,9 +2022,24 @@ class App:
                 messagebox.showwarning(APP_NAME, f"Invalid year for {song['original'].name}")
                 return
 
+        dirty_songs = [s for s in self.songs if _is_song_dirty(s)]
+        if not dirty_songs:
+            messagebox.showinfo(
+                APP_NAME,
+                "No changes to save — all loaded CON files are unchanged.",
+            )
+            return
+
+        skipped = len(self.songs) - len(dirty_songs)
+        skip_note = (
+            f"Skipping {skipped} unchanged file(s).\n"
+            if skipped
+            else ""
+        )
         confirmed = messagebox.askyesno(
             APP_NAME,
-            f"Rebuild and overwrite {len(self.songs)} original CON file(s)?\n\n"
+            f"Rebuild and overwrite {len(dirty_songs)} modified CON file(s)?\n"
+            f"{skip_note}\n"
             "Backups are kept until every replacement succeeds.\n"
             "_import folders will be deleted after saving.",
             icon="warning",
@@ -1975,10 +2048,10 @@ class App:
             return
 
         self._set_busy(True, "Building songs…")
-        self.progress["maximum"] = len(self.songs)
+        self.progress["maximum"] = len(dirty_songs)
         self.progress["value"] = 0
 
-        threading.Thread(target=self.save_worker, daemon=True).start()
+        threading.Thread(target=self.save_worker, args=(dirty_songs,), daemon=True).start()
 
     def _build_one(self, song: dict) -> Path:
         yaml_path = song["yaml"]
@@ -2089,8 +2162,13 @@ class App:
         digest = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:10]
         return backup_root / f"{digest}_{original.name}"
 
-    def save_worker(self):
-        backup_root = (self.folder or self.songs[0]["original"].parent) / (
+    def save_worker(self, songs_to_save: list[dict] | None = None):
+        target_songs = list(songs_to_save) if songs_to_save is not None else [s for s in self.songs if _is_song_dirty(s)]
+        if not target_songs:
+            self.events.put(("save_done", "No modified CON files to rebuild."))
+            return
+
+        backup_root = (self.folder or target_songs[0]["original"].parent) / (
             ".chilliconcarne_backup_" + time.strftime("%Y%m%d_%H%M%S")
         )
         backups = {}
@@ -2100,18 +2178,18 @@ class App:
         try:
             backup_root.mkdir(parents=True, exist_ok=True)
 
-            for song in self.songs:
+            for song in target_songs:
                 original = song["original"]
                 backup = self._backup_target_for(backup_root, self.folder, original)
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, backup)
                 backups[original] = backup
 
-            total = len(self.songs)
+            total = len(target_songs)
             completed = 0
 
             with ThreadPoolExecutor(max_workers=MAX_BUILD_WORKERS) as pool:
-                futures = {pool.submit(self._build_one, s): s for s in self.songs}
+                futures = {pool.submit(self._build_one, s): s for s in target_songs}
                 for fut in as_completed(futures):
                     song = futures[fut]
                     output = fut.result()
@@ -2125,13 +2203,17 @@ class App:
                 os.replace(output, original)
                 replaced.append(original)
 
+            for song in target_songs:
+                song["custom_art"] = None
+                song["baseline"] = _metadata_snapshot(song)
+
             shutil.rmtree(backup_root, ignore_errors=True)
             self.cleanup_import_dirs(log_result=True)
 
             self.events.put(
                 (
                     "save_done",
-                    f"Successfully rebuilt, replaced {len(replaced)} CON file(s), and cleaned up _import folders!",
+                    f"Successfully rebuilt, replaced {len(replaced)} modified CON file(s), and cleaned up _import folders!",
                 )
             )
 
